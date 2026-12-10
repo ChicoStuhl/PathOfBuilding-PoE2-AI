@@ -233,14 +233,16 @@ def ninja_overview(category: str, league: str | None) -> list[dict[str, Any]]:
 # MCP tools
 # ---------------------------------------------------------------------------
 
+GUIDE = (Path(__file__).resolve().parents[1] / "BUILD_GUIDE.md").read_text(encoding="utf-8")
+
 server = MCPServer(
     "pob",
     instructions=(
         "Drives a headless Path of Building (Path of Exile 2) instance. One build is loaded at a time; "
         "all edits apply to it and stats are recalculated after every change. Typical flow: pob_new_build "
-        "(or pob_import_code / pob_load_build) -> add skills/items -> allocate passives (use pob_node_power "
-        "to find efficient nodes) -> pob_get_summary -> pob_save_to_builds so the user can open it in PoB. "
-        "Use ninja_prices for item budgets (prices in divine orbs)."
+        "(or pob_import_code / pob_load_build) -> pob_live_start so the user watches it in PoB -> skills, "
+        "items, passives -> pob_get_summary. Use ninja_prices for item budgets (prices in divine orbs).\n\n"
+        + GUIDE
     ),
 )
 
@@ -408,10 +410,23 @@ def pob_node_power(
     sort: str = "perPoint",
     type: str | None = None,
     include_ascendancy: bool = False,
+    extra_stats: list[str] | None = None,
 ) -> Any:
     """Rank reachable unallocated nodes by how much allocating their path improves `stat`
-    (e.g. CombinedDPS, FullDPS, Life, EnergyShield, TotalEHP). sort: perPoint or total."""
+    (e.g. CombinedDPS, FullDPS, Life, EnergyShield, TotalEHP). sort: perPoint or total.
+    extra_stats: other outputs whose change is reported per node (default Life, EnergyShield, Mana, Spirit)."""
     return _call("node_power", stat=stat, max_distance=max_distance, limit=limit, sort=sort, type=type,
+                 include_ascendancy=include_ascendancy, extra_stats=extra_stats)
+
+
+@server.tool()
+def pob_prune_candidates(stat: str = "CombinedDPS", extra_stats: list[str] | None = None, limit: int = 30,
+                         include_ascendancy: bool = False) -> Any:
+    """Allocated passives that can be deallocated without disconnecting the tree (leaf nodes), sorted by the
+    smallest loss of `stat`. Alternate start points from jewels (Split Personality) count as roots: after the
+    two starts connect, the original start's path becomes removable here. Deallocate with pob_dealloc_nodes,
+    re-check (new leaves appear), and spend the refunded points with pob_node_power."""
+    return _call("prune_candidates", stat=stat, extra_stats=extra_stats, limit=limit,
                  include_ascendancy=include_ascendancy)
 
 
@@ -460,6 +475,21 @@ def pob_add_item(raw: str, slot: str | None = None) -> Any:
     'Rarity: RARE\\nStorm Grip\\nWrapped Quarterstaff\\nAdds 10 to 20 Physical Damage'.
     For uniques, get the text from pob_get_unique. Without slot it auto-equips into the first free valid slot."""
     return _call("add_item", raw=raw, slot=slot)
+
+
+@server.tool()
+def pob_list_jewel_sockets(limit: int = 20) -> Any:
+    """Passive tree jewel sockets nearest to the current tree (node id, path distance, socketed jewel)."""
+    return _call("list_jewel_sockets", limit=limit)
+
+
+@server.tool()
+def pob_socket_jewel(node_id: int, raw: str) -> Any:
+    """Allocate a passive tree jewel socket (with its path) and socket a jewel from item text. Use for
+    radius jewels and tree-pathing jewels such as Split Personality ('Can Allocate Passive Skills from the
+    X's starting point'), From Nothing or Controlled Metamorphosis; after socketing, nodes near the new
+    start point get short paths (check with pob_search_nodes / pob_node_power)."""
+    return _call("socket_jewel", node_id=node_id, raw=raw)
 
 
 @server.tool()
@@ -518,6 +548,227 @@ def pob_set_config(values: dict[str, Any]) -> Any:
     """Set Configuration tab options by var name, e.g. {'enemyIsBoss': 'Pinnacle', 'conditionMoving': true}.
     Use null to clear an option."""
     return _call("set_config", values=values)
+
+
+# Mechanics (see BUILD_GUIDE.md) ---------------------------------------------------------
+
+
+@server.tool()
+def pob_gem_info(name: str, level: int = 20) -> Any:
+    """Full text of a skill or support gem at a level: description, skill types, weapon restrictions,
+    and every stat line (what it consumes, forbids, converts, or conditions on)."""
+    return _call("gem_info", name=name, level=level)
+
+
+@server.tool()
+def pob_find_mechanics(
+    keywords: list[str],
+    sources: list[str] | None = None,
+    match_all: bool = False,
+    include_small: bool = False,
+    limit: int = 40,
+) -> Any:
+    """Find interactions for a mechanic across passive notables/keystones, all ascendancies, unique items
+    and gems. sources: any of nodes, uniques, gems (default all). Results ranked by keywords matched; passive
+    results include whether they are allocated and their path distance."""
+    return _call("find_mechanics", keywords=keywords, sources=sources, match_all=match_all,
+                 include_small=include_small, limit=limit)
+
+
+@server.tool()
+def pob_unsupported_mods() -> Any:
+    """Modifiers on equipped items and allocated passives that PoB does not (fully) calculate.
+    Their effect is NOT in the DPS/defence numbers; reason about them yourself."""
+    return _call("unsupported_mods")
+
+
+@server.tool()
+def pob_config_impact(stats: list[str] | None = None, include_general: bool = False) -> Any:
+    """Conditional mechanics: toggle each Configuration option relevant to this build and report how
+    the stats change (default CombinedDPS, TotalEHP, Life). Use it to see which conditions the numbers
+    depend on and decide realistic settings."""
+    return _call("config_impact", stats=stats, include_general=include_general)
+
+
+# Mechanics graph (ai/mechanics) ---------------------------------------------------------
+
+import sqlite3
+import sys as _sys
+
+MECH_DB = CACHE_DIR / "mechanics.db"
+ENTITIES_JSON = CACHE_DIR / "entities.json"
+ROLES = ("generate", "consume", "sustain", "capacity", "payoff", "forbid", "convert", "scale", "mention")
+GEAR_KINDS = ("notable", "keystone", "ascendancy", "unique", "skill", "support", "passive", "socket", "affix", "rune")
+
+
+def _mech_db() -> sqlite3.Connection:
+    data_mtime = max(p.stat().st_mtime for p in (SRC_DIR / "Data").rglob("*.lua"))
+    if not MECH_DB.exists() or MECH_DB.stat().st_mtime < data_mtime:
+        _rebuild_graph()
+    con = sqlite3.connect(MECH_DB)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def _rebuild_graph() -> dict:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    bridge.call("export_entities", {"path": str(ENTITIES_JSON)})
+    _sys.path.insert(0, str(REPO / "ai" / "mechanics"))
+    from build_graph import build  # noqa: E402
+    return build(ENTITIES_JSON, MECH_DB)
+
+
+def _entity_row(row: sqlite3.Row) -> dict[str, Any]:
+    out = {"kind": row["kind"], "name": row["name"]}
+    if row["kind"] in ("notable", "keystone", "ascendancy", "passive", "socket"):
+        out["node_id"] = int(row["ref"])
+    if row["grp"]:
+        out["group"] = row["grp"]
+    if row["level"]:
+        out["level"] = row["level"]
+    return out
+
+
+def _who(con: sqlite3.Connection, mechanic: str, role: str, kinds: list[str] | None, exclude: str | None,
+         limit: int) -> list[dict[str, Any]]:
+    kinds = kinds or list(GEAR_KINDS)
+    q = f"""SELECT e.*, l.text, l.parsed FROM edges g JOIN entities e ON e.id = g.entity_id
+            LEFT JOIN lines l ON l.id = g.line_id
+            WHERE g.mechanic = ? AND g.role = ? AND e.kind IN ({",".join("?" * len(kinds))})
+            ORDER BY CASE e.kind WHEN 'keystone' THEN 0 WHEN 'ascendancy' THEN 1 WHEN 'unique' THEN 2
+                     WHEN 'skill' THEN 3 WHEN 'support' THEN 4 WHEN 'notable' THEN 5 WHEN 'rune' THEN 6
+                     WHEN 'affix' THEN 7 ELSE 8 END, e.name"""
+    grouped: dict[tuple, dict[str, Any]] = {}
+    for row in con.execute(q, (mechanic, role, *kinds)):
+        if exclude and row["name"].lower() == exclude.lower():
+            continue
+        key = (row["kind"], row["name"], row["grp"])
+        item = grouped.get(key)
+        if not item:
+            item = _entity_row(row)
+            item["lines"] = []
+            grouped[key] = item
+        if row["text"] and row["text"] not in item["lines"]:
+            item["lines"].append(row["text"] + ("" if row["parsed"] else "  [not calculated by PoB]"))
+    return list(grouped.values())[:limit]
+
+
+@server.tool()
+def mech_list(filter: str | None = None) -> Any:
+    """Mechanics in the interaction graph with how many entities have each role
+    (generate, consume, sustain, capacity, payoff, forbid, convert, scale)."""
+    con = _mech_db()
+    rows = con.execute("SELECT mechanic, role, COUNT(DISTINCT entity_id) n FROM edges GROUP BY mechanic, role").fetchall()
+    out: dict[str, dict[str, int]] = {}
+    for r in rows:
+        if filter and filter.lower() not in r["mechanic"].lower():
+            continue
+        out.setdefault(r["mechanic"], {})[r["role"]] = r["n"]
+    return out
+
+
+@server.tool()
+def mech_who(mechanic: str, role: str, kinds: list[str] | None = None, limit: int = 60) -> Any:
+    """Who has a given role for a mechanic, across the whole game data. role: generate, consume, sustain,
+    capacity, payoff, forbid, convert, scale. kinds filter: notable, keystone, ascendancy, unique, skill,
+    support, passive, affix (craftable rare/jewel/corrupted/desecrated mods, group shows allowed slots),
+    rune (runes, soul cores, idols). Lines PoB does not calculate are marked."""
+    if role not in ROLES:
+        raise BridgeError(f"role must be one of {ROLES}")
+    return _who(_mech_db(), mechanic, role, kinds, None, limit)
+
+
+@server.tool()
+def mech_entity(name: str) -> Any:
+    """All mechanics an entity (gem, unique, passive/keystone/ascendancy node) touches, line by line."""
+    con = _mech_db()
+    rows = con.execute("SELECT * FROM entities WHERE lower(name) = lower(?) OR lower(name) LIKE lower(?)",
+                       (name, f"{name},%")).fetchall()
+    if not rows:
+        rows = con.execute("SELECT * FROM entities WHERE name LIKE ? LIMIT 10", (f"%{name}%",)).fetchall()
+    out = []
+    for e in rows[:10]:
+        item = _entity_row(e)
+        if e["skill_types"] and e["skill_types"] != "[]":
+            item["skillTypes"] = json.loads(e["skill_types"])
+        lines = []
+        for l in con.execute("SELECT * FROM lines WHERE entity_id = ?", (e["id"],)):
+            roles = sorted({f"{g['mechanic']}:{g['role']}" for g in
+                            con.execute("SELECT mechanic, role FROM edges WHERE line_id = ?", (l["id"],))})
+            lines.append({"text": l["text"], "pobCalculates": bool(l["parsed"]), "mechanics": roles})
+        item["lines"] = lines
+        item["typeFacts"] = sorted({f"{g['mechanic']}:{g['role']}" for g in
+                                    con.execute("SELECT mechanic, role FROM edges WHERE entity_id = ? AND line_id IS NULL",
+                                                (e["id"],))})
+        out.append(item)
+    return out
+
+
+@server.tool()
+def mech_loops(skill: str, kinds: list[str] | None = None, limit_per_role: int = 25) -> Any:
+    """Resource loops for a skill gem: every mechanic it consumes or requires, what it forbids, and for each
+    consumed mechanic who generates it, who sustains it (chance not to consume), who raises its maximum and
+    who pays off from it. Also lists what the skill itself generates (e.g. ailments, ground effects)."""
+    con = _mech_db()
+    ent = con.execute("SELECT * FROM entities WHERE lower(name) = lower(?) AND kind IN ('skill','support')",
+                      (skill,)).fetchone()
+    if not ent:
+        raise BridgeError(f"skill gem not found: {skill}")
+    own: dict[str, set[str]] = {}
+    for g in con.execute("SELECT mechanic, role FROM edges WHERE entity_id = ?", (ent["id"],)):
+        own.setdefault(g["mechanic"], set()).add(g["role"])
+    families = {"Attack", "Area of Effect", "Critical Hit", "Strike", "Slam", "Melee", "Spell", "Duration",
+                "Projectile", "Movement/Teleport", "Quarterstaff", "Bow", "Crossbow", "Mace", "Sword", "Spear",
+                "Unarmed", "Channelling", "Cooldown", "Life", "Mana", "Energy Shield"}
+    consumed = [m for m, r in own.items() if "consume" in r and m not in families]
+    forbidden = [m for m, r in own.items() if "forbid" in r]
+    generated = [m for m, r in own.items() if "generate" in r]
+    loops = {}
+    for mech in consumed:
+        loops[mech] = {
+            "skillCannotGenerateItself": mech in forbidden,
+            "generators": _who(con, mech, "generate", kinds, skill, limit_per_role),
+            "sustain": _who(con, mech, "sustain", kinds, skill, limit_per_role),
+            "capacity": _who(con, mech, "capacity", kinds, skill, limit_per_role),
+            "payoffs": _who(con, mech, "payoff", kinds, skill, limit_per_role),
+        }
+    feeds = {mech: _who(con, mech, "payoff", kinds, skill, limit_per_role) for mech in generated
+             if mech not in families}
+    return {
+        "skill": ent["name"],
+        "skillTypes": json.loads(ent["skill_types"] or "[]"),
+        "selfRoles": {m: sorted(r) for m, r in own.items() if m not in families},
+        "selfLines": [l["text"] for l in con.execute("SELECT text FROM lines WHERE entity_id = ?", (ent["id"],))],
+        "consumes": consumed,
+        "forbids": forbidden,
+        "generates": generated,
+        "loops": loops,
+        "payoffsForWhatItGenerates": feeds,
+    }
+
+
+@server.tool()
+def mech_search(query: str, kinds: list[str] | None = None, limit: int = 40) -> Any:
+    """Full-text search over every line of every passive, unique and gem (SQLite FTS5 syntax:
+    words, "exact phrase", OR, NOT, prefix*)."""
+    con = _mech_db()
+    kinds = kinds or list(GEAR_KINDS)
+    q = f"""SELECT e.*, l.text, l.parsed FROM lines_fts f JOIN lines l ON l.id = f.rowid
+            JOIN entities e ON e.id = l.entity_id
+            WHERE lines_fts MATCH ? AND e.kind IN ({",".join("?" * len(kinds))}) ORDER BY rank LIMIT ?"""
+    out = []
+    for row in con.execute(q, (query, *kinds, limit)):
+        item = _entity_row(row)
+        item["line"] = row["text"]
+        item["pobCalculates"] = bool(row["parsed"])
+        out.append(item)
+    return out
+
+
+@server.tool()
+def mech_rebuild() -> Any:
+    """Rebuild the mechanics graph from the current PoB data (done automatically when PoB data changes)."""
+    return _rebuild_graph()
 
 
 # Live sync with the PoB GUI -------------------------------------------------------

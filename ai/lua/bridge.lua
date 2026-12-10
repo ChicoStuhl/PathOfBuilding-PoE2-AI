@@ -400,6 +400,43 @@ function commands.dealloc_nodes(args)
 	return treeSummary()
 end
 
+-- Allocated passives that can be removed without disconnecting anything else (nothing depends on them
+-- except themselves), with the stat loss of removing each. Alternate start points (e.g. Split Personality)
+-- count as roots, so once two starts connect, the old path's nodes show up here and can be refunded.
+function commands.prune_candidates(args)
+	local stat = args.stat or "CombinedDPS"
+	local extra = args.extra_stats or { "Life", "EnergyShield", "TotalEHP" }
+	local calcFunc, calcBase = build.calcsTab:GetMiscCalculator()
+	local list = { }
+	for _, node in pairs(build.spec.allocNodes) do
+		local removable = node.depends and #node.depends <= 1 and node.type ~= "ClassStart" and node.type ~= "AscendClassStart"
+			and (args.include_ascendancy or not node.ascendancyName)
+		if removable then
+			local out = calcFunc({ removeNodes = { [node] = true } }, stat == "FullDPS", nil, not (stat:find("EHP") or table.concat(extra, ","):find("EHP")))
+			local base = calcBase[stat] or 0
+			local entry = {
+				id = node.id, name = node.dn, type = node.type, stats = node.sd,
+				loss = base - (out[stat] or 0),
+				lossPercent = base ~= 0 and (base - (out[stat] or 0)) / base * 100 or nil,
+				otherLoss = { },
+			}
+			for _, k in ipairs(extra) do
+				local d = (calcBase[k] or 0) - (out[k] or 0)
+				if isNumber(d) and d ~= 0 then
+					entry.otherLoss[k] = d
+				end
+			end
+			table.insert(list, entry)
+		end
+	end
+	table.sort(list, function(a, b) return (a.lossPercent or a.loss) < (b.lossPercent or b.loss) end)
+	local limit = args.limit or 30
+	while #list > limit do
+		table.remove(list)
+	end
+	return { stat = stat, base = calcBase[stat], nodes = list }
+end
+
 function commands.reset_tree()
 	build.spec:ResetNodes()
 	build.spec:BuildAllDependsAndPaths()
@@ -579,6 +616,60 @@ function commands.add_item(args)
 	return { itemId = item.id, name = item.name, base = item.baseName, equippedIn = equippedIn }
 end
 
+-- Passive tree jewel sockets ------------------------------------------------------
+
+function commands.list_jewel_sockets(args)
+	local list = { }
+	local itemsTab = build.itemsTab
+	for nodeId, control in pairs(itemsTab.sockets) do
+		local node = build.spec.nodes[nodeId]
+		if node then
+			local item = control.selItemId and itemsTab.items[control.selItemId]
+			table.insert(list, {
+				nodeId = nodeId,
+				name = node.dn,
+				allocated = node.alloc and true or false,
+				pathDist = node.pathDist,
+				jewel = item and item.name or nil,
+			})
+		end
+	end
+	table.sort(list, function(a, b) return (a.pathDist or 1000) < (b.pathDist or 1000) end)
+	local limit = args.limit or 20
+	while #list > limit do
+		table.remove(list)
+	end
+	return list
+end
+
+-- Allocate a tree jewel socket (and its path) and socket the jewel described by raw item text.
+function commands.socket_jewel(args)
+	local nodeId = tonumber(args.node_id)
+	local node = build.spec.nodes[nodeId]
+	local control = build.itemsTab.sockets[nodeId]
+	if not node or not control then
+		error("node " .. tostring(args.node_id) .. " is not a jewel socket")
+	end
+	if not node.alloc then
+		build.spec:AllocNode(node)
+		if not node.alloc then
+			error("could not allocate the socket (no path)")
+		end
+	end
+	local itemsTab = build.itemsTab
+	itemsTab:CreateDisplayItemFromRaw(args.raw)
+	local item = itemsTab.displayItem
+	if not item then
+		error("could not parse jewel text")
+	end
+	itemsTab:AddDisplayItem(true)
+	control:SetSelItemId(item.id)
+	itemsTab:PopulateSlots()
+	build.spec:BuildAllDependsAndPaths()
+	recalc()
+	return { nodeId = nodeId, itemId = item.id, name = item.name, pointsUsed = (build.spec:CountAllocNodes()) }
+end
+
 function commands.remove_item(args)
 	local itemsTab = build.itemsTab
 	local item = itemsTab.items[tonumber(args.itemId)]
@@ -725,6 +816,463 @@ function commands.set_config(args)
 	build.configTab:BuildModList()
 	recalc()
 	return commands.get_stats({})
+end
+
+-- Mechanics ----------------------------------------------------------------------
+-- Tools for reasoning beyond the DPS number: what a gem actually does, which tree/unique/gem
+-- texts interact with given mechanics, which modifiers PoB ignores, and which conditional
+-- mechanics (Configuration tab) change the numbers.
+
+local skillTypeNames = { }
+for name, id in pairs(SkillType or { }) do
+	skillTypeNames[id] = name
+end
+
+local function findGem(name)
+	local q = lower(name)
+	for _, gem in pairs(data.gems) do
+		if lower(gem.name) == q then
+			return gem
+		end
+	end
+end
+
+local function cleanText(s)
+	return ((s or ""):gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", ""))
+end
+
+local function gemText(gem, level)
+	local ge = gem.grantedEffect
+	local sets = { }
+	for index, statSet in ipairs(ge.statSets or { }) do
+		local entry = { label = statSet.label }
+		local lvl = statSet.levels and (statSet.levels[level] or statSet.levels[1]) or { }
+		entry.critChance = lvl.critChance
+		entry.attackDamagePercent = lvl.baseMultiplier and lvl.baseMultiplier * 100 or nil
+		local ok, lines = pcall(function()
+			local instance = { level = level, quality = 0, gemData = gem, grantedEffect = ge }
+			local stats = calcLib.buildSkillInstanceStats(instance, ge, statSet)
+			return (data.describeStats(stats, statSet.statDescriptionScope))
+		end)
+		entry.lines = ok and lines or { "(could not describe stats: " .. tostring(lines) .. ")" }
+		sets[index] = entry
+	end
+	return sets
+end
+
+function commands.gem_info(args)
+	local gem = findGem(args.name)
+	if not gem then
+		error("gem not found: " .. tostring(args.name))
+	end
+	local ge = gem.grantedEffect
+	local types = { }
+	for id in pairs(ge.skillTypes or { }) do
+		table.insert(types, skillTypeNames[id] or tostring(id))
+	end
+	table.sort(types)
+	local weapons = { }
+	for w in pairs(ge.weaponTypes or { }) do
+		table.insert(weapons, w)
+	end
+	return {
+		name = gem.name,
+		support = ge.support or false,
+		tags = gem.tagString,
+		skillTypes = types,
+		weaponTypes = weapons,
+		description = ge.description,
+		requirements = { str = gem.reqStr, dex = gem.reqDex, int = gem.reqInt },
+		statSets = gemText(gem, tonumber(args.level) or 20),
+	}
+end
+
+local gemTextCache
+local function allGemTexts()
+	if not gemTextCache then
+		gemTextCache = { }
+		for _, gem in pairs(data.gems) do
+			local parts = { gem.name, gem.tagString or "", gem.grantedEffect and gem.grantedEffect.description or "" }
+			local ok, sets = pcall(gemText, gem, 20)
+			if ok then
+				for _, set in ipairs(sets) do
+					for _, line in ipairs(set.lines or { }) do
+						table.insert(parts, line)
+					end
+				end
+			end
+			gemTextCache[gem.name] = { gem = gem, text = table.concat(parts, "\n") }
+		end
+	end
+	return gemTextCache
+end
+
+local function matchKeywords(text, keywords, matchAll)
+	local t = lower(text)
+	local hits = { }
+	for _, k in ipairs(keywords) do
+		if t:find(lower(k), 1, true) then
+			table.insert(hits, k)
+		end
+	end
+	if matchAll and #hits < #keywords then
+		return nil
+	end
+	return #hits > 0 and hits or nil
+end
+
+-- Search every text source for keywords: passive nodes (incl. keystones and all ascendancies),
+-- unique items, and gems. Results are ranked by how many keywords they mention.
+function commands.find_mechanics(args)
+	local keywords = args.keywords or { }
+	if type(keywords) == "string" then
+		keywords = { keywords }
+	end
+	local sources = { }
+	for _, s in ipairs(args.sources or { "nodes", "uniques", "gems" }) do
+		sources[s] = true
+	end
+	local limit = args.limit or 40
+	local results = { }
+
+	if sources.nodes then
+		local seen = { }
+		for _, node in pairs(build.spec.tree.nodes) do
+			if node.sd and node.dn and (node.type == "Notable" or node.type == "Keystone" or node.ascendancyName or args.include_small) then
+				local text = node.dn .. "\n" .. table.concat(node.sd, "\n")
+				local hits = matchKeywords(text, keywords, args.match_all)
+				local key = node.dn .. "|" .. (node.ascendancyName or "")
+				if hits and not seen[key] then
+					seen[key] = true
+					local live = build.spec.nodes[node.id]
+					table.insert(results, {
+						source = node.ascendancyName and "ascendancy" or (node.type == "Keystone" and "keystone" or "passive"),
+						id = node.id,
+						name = node.dn,
+						ascendancy = node.ascendancyName,
+						allocated = live and live.alloc or false,
+						pathDist = live and live.pathDist,
+						text = node.sd,
+						hits = hits,
+					})
+				end
+			end
+		end
+	end
+
+	if sources.uniques then
+		for name, item in pairs(main.uniqueDB.list) do
+			local hits = matchKeywords(item.raw or name, keywords, args.match_all)
+			if hits then
+				local lines = { }
+				for line in (item.raw or ""):gmatch("[^\n]+") do
+					if matchKeywords(line, keywords) then
+						table.insert(lines, line)
+					end
+				end
+				table.insert(results, {
+					source = "unique",
+					name = name,
+					type = item.type,
+					levelReq = item.requirements and item.requirements.level,
+					text = lines,
+					hits = hits,
+				})
+			end
+		end
+	end
+
+	if sources.gems then
+		for name, entry in pairs(allGemTexts()) do
+			local hits = matchKeywords(entry.text, keywords, args.match_all)
+			if hits then
+				local ge = entry.gem.grantedEffect
+				local lines = { }
+				for line in entry.text:gmatch("[^\n]+") do
+					if matchKeywords(line, keywords) then
+						table.insert(lines, line)
+					end
+				end
+				table.insert(results, {
+					source = ge and ge.support and "support" or "skill",
+					name = name,
+					tags = entry.gem.tagString,
+					text = lines,
+					hits = hits,
+				})
+			end
+		end
+	end
+
+	table.sort(results, function(a, b)
+		if #a.hits ~= #b.hits then
+			return #a.hits > #b.hits
+		end
+		return a.name < b.name
+	end)
+	while #results > limit do
+		table.remove(results)
+	end
+	return results
+end
+
+-- Modifiers in the current build that PoB does not (fully) calculate.
+function commands.unsupported_mods()
+	local result = { items = { }, passives = { } }
+	local itemsTab = build.itemsTab
+	for _, slot in ipairs(itemsTab.orderedSlots) do
+		local item = slot.selItemId and itemsTab.items[slot.selItemId]
+		if item and slot:IsShown() then
+			for _, listName in ipairs({ "enchantModLines", "runeModLines", "implicitModLines", "explicitModLines", "crucibleModLines" }) do
+				for _, modLine in ipairs(item[listName] or { }) do
+					if modLine.extra or (modLine.modList and #modLine.modList == 0) then
+						table.insert(result.items, { slot = slot.slotName, item = item.name, line = modLine.line, partial = modLine.extra ~= nil and modLine.modList and #modLine.modList > 0 or false })
+					end
+				end
+			end
+		end
+	end
+	for _, node in pairs(build.spec.allocNodes) do
+		if node.unknown or node.extra then
+			table.insert(result.passives, { id = node.id, name = node.dn, ascendancy = node.ascendancyName, text = node.sd, partial = node.extra or false })
+		elseif node.mods then
+			for i, mod in ipairs(node.mods) do
+				if mod.extra and node.sd[i] then
+					table.insert(result.passives, { id = node.id, name = node.dn, line = node.sd[i], partial = true })
+				end
+			end
+		end
+	end
+	return result
+end
+
+-- Conditional mechanics: Configuration options that apply to this build (PoB only shows options
+-- for conditions the build actually references) and how toggling each one changes the stats.
+function commands.config_impact(args)
+	local keys = args.stats or { "CombinedDPS", "TotalEHP", "Life" }
+	local configTab = build.configTab
+	local input = configTab.input
+	local results = { }
+	local varByName = { }
+	for _, opt in ipairs(configOptions) do
+		if opt.var then
+			varByName[opt.var] = opt
+		end
+	end
+	local calcFunc = build.calcsTab:GetMiscCalculator()
+	configTab:BuildModList()
+	local base = calcFunc()
+	for var, control in pairs(configTab.varControls) do
+		local opt = varByName[var]
+		local shown = control.shown
+		if type(shown) == "function" then
+			local ok, res = pcall(shown)
+			shown = ok and res
+		end
+		local conditional = opt and (opt.ifCond or opt.ifSkill or opt.ifSkillType or opt.ifSkillFlag or opt.ifSkillData
+			or opt.ifFlag or opt.ifPlayerFlag or opt.ifNode or opt.ifMult or opt.ifEnemyCond or opt.ifStat or opt.ifEnemyStat
+			or opt.ifOption or opt.ifTagType or opt.ifMod) and true or false
+		if opt and shown and (conditional or args.include_general) and (opt.type == "check" or opt.type == "count" or opt.type == "countAllowZero") then
+			local cur = input[var]
+			local trial
+			if opt.type == "check" then
+				trial = not cur
+			else
+				trial = (tonumber(cur) or 0) == 0 and (tonumber(args.count_value) or 1) or 0
+			end
+			input[var] = trial
+			configTab:BuildModList()
+			local out = calcFunc()
+			input[var] = cur
+			local deltas = { }
+			local any = false
+			for _, k in ipairs(keys) do
+				local b, a = base[k] or 0, out[k] or 0
+				if isNumber(a) and isNumber(b) and a ~= b then
+					deltas[k] = { before = b, after = a, percent = b ~= 0 and (a - b) / b * 100 or nil }
+					any = true
+				end
+			end
+			if any or args.include_zero then
+				table.insert(results, {
+					var = var,
+					label = cleanText(opt.label),
+					type = opt.type,
+					current = cur,
+					tried = trial,
+					deltas = deltas,
+					tooltip = opt.tooltip and cleanText(opt.tooltip) or nil,
+				})
+			end
+		end
+	end
+	configTab:BuildModList()
+	recalc()
+	local sortKey = keys[1]
+	table.sort(results, function(a, b)
+		local da = a.deltas[sortKey] and math.abs(a.deltas[sortKey].percent or 0) or 0
+		local db = b.deltas[sortKey] and math.abs(b.deltas[sortKey].percent or 0) or 0
+		return da > db
+	end)
+	return results
+end
+
+-- Export every passive, unique and gem with its text lines and PoB's parse of each line.
+-- Consumed by ai/mechanics/build_graph.py to build the interaction graph.
+local function parseLine(text)
+	local ok, list, extra = pcall(modLib.parseMod, text)
+	local mods = { }
+	if ok and list then
+		for _, mod in ipairs(list) do
+			local tags = { }
+			for _, tag in ipairs(mod) do
+				if type(tag) == "table" and tag.type then
+					table.insert(tags, tag.type .. ":" .. tostring(tag.var or tag.stat or tag.actor or tag.skillType or ""))
+				end
+			end
+			table.insert(mods, { name = mod.name, type = mod.type, tags = tags })
+		end
+	end
+	return { text = text, mods = mods, parsed = ok and list ~= nil and not extra }
+end
+
+function commands.export_entities(args)
+	local entities = { }
+	local function add(entity, lines)
+		entity.lines = { }
+		for _, line in ipairs(lines) do
+			line = cleanText(line)
+			if line:match("%S") then
+				table.insert(entity.lines, parseLine(line))
+			end
+		end
+		table.insert(entities, entity)
+	end
+
+	-- Passives: notables, keystones and ascendancy nodes individually; small nodes deduplicated by text
+	local smallSeen = { }
+	for id, node in pairs(build.spec.tree.nodes) do
+		if node.sd and #node.sd > 0 and node.dn and node.type ~= "ClassStart" and node.type ~= "AscendClassStart" then
+			local kind = node.ascendancyName and "ascendancy" or (node.type == "Keystone" and "keystone")
+				or (node.type == "Notable" and "notable") or (node.type == "Socket" and "socket") or "passive"
+			local key = node.dn .. "|" .. table.concat(node.sd, "|")
+			if kind ~= "passive" or not smallSeen[key] then
+				smallSeen[key] = true
+				add({ kind = kind, name = node.dn, ref = tostring(id), group = node.ascendancyName }, node.sd)
+			end
+		end
+	end
+
+	-- Uniques
+	for name, item in pairs(main.uniqueDB.list) do
+		local lines = { }
+		for _, listName in ipairs({ "implicitModLines", "explicitModLines" }) do
+			for _, modLine in ipairs(item[listName] or { }) do
+				table.insert(lines, modLine.line)
+			end
+		end
+		add({ kind = "unique", name = name, ref = name, group = item.type,
+			level = item.requirements and item.requirements.level }, lines)
+	end
+
+	-- Gems
+	for _, gem in pairs(data.gems) do
+		local ge = gem.grantedEffect
+		if ge then
+			local lines = { }
+			if ge.description then
+				table.insert(lines, ge.description)
+			end
+			local ok, sets = pcall(gemText, gem, 20)
+			if ok then
+				for _, set in ipairs(sets) do
+					for _, line in ipairs(set.lines or { }) do
+						table.insert(lines, line)
+					end
+				end
+			end
+			-- Quality effects at 20% quality; the alternative effect needs "Gem Quality grants Socketed
+			-- Skills an additional effect" (Gemling Legionnaire's Advanced Thaumaturgy).
+			local function qualityLines(list, prefix)
+				if not list or not ge.statSets or not ge.statSets[1] then
+					return
+				end
+				local stats = { }
+				for _, s in ipairs(list) do
+					stats[s[1]] = (s[2] or 0) * 20
+				end
+				local okQ, desc = pcall(data.describeStats, stats, ge.statSets[1].statDescriptionScope)
+				if okQ and desc then
+					for _, line in ipairs(desc) do
+						table.insert(lines, prefix .. line)
+					end
+				end
+			end
+			qualityLines(ge.qualityStats, "[Quality 20%] ")
+			qualityLines(ge.altQualityStats, "[Alt quality 20%, needs Advanced Thaumaturgy] ")
+			local types = { }
+			for id in pairs(ge.skillTypes or { }) do
+				table.insert(types, skillTypeNames[id] or tostring(id))
+			end
+			table.sort(types)
+			local weapons = { }
+			for w in pairs(ge.weaponTypes or { }) do
+				table.insert(weapons, w)
+			end
+			add({ kind = ge.support and "support" or "skill", name = gem.name, ref = gem.name, group = gem.tagString,
+				skillTypes = types, weaponTypes = weapons }, lines)
+		end
+	end
+
+	-- Craftable affixes (rares, jewels, corruptions, desecrated): one entity per mod group, highest tier
+	for _, key in ipairs({ "Item", "Jewel", "Corruption", "Desecrated", "Flask", "Charm" }) do
+		local best = { }
+		for id, mod in pairs(data.itemMods[key] or { }) do
+			if type(mod) == "table" and mod[1] and not mod.hidden then
+				local groupKey = key .. "|" .. tostring(mod.group or id) .. "|" .. tostring(mod.type)
+				local cur = best[groupKey]
+				if not cur or (mod.level or 0) > (cur.level or 0) then
+					best[groupKey] = mod
+					mod._id = id
+				end
+			end
+		end
+		for _, mod in pairs(best) do
+			local slots = { }
+			for i, k in ipairs(mod.weightKey or { }) do
+				if (mod.weightVal and mod.weightVal[i] or 0) > 0 and k ~= "default" then
+					table.insert(slots, k)
+				end
+			end
+			local lines = { }
+			for _, line in ipairs(mod) do
+				table.insert(lines, line)
+			end
+			add({ kind = "affix", name = (mod.affix and mod.affix ~= "" and mod.affix or mod._id), ref = mod._id,
+				group = key .. " " .. tostring(mod.type or "") .. ": " .. table.concat(slots, ","), level = mod.level }, lines)
+		end
+	end
+
+	-- Runes, soul cores and idols: one entity per rune per slot type
+	for name, bySlot in pairs(data.itemMods.Runes or { }) do
+		if type(bySlot) == "table" then
+			for slot, mod in pairs(bySlot) do
+				if type(mod) == "table" then
+					local lines = { }
+					for _, line in ipairs(mod) do
+						table.insert(lines, line)
+					end
+					add({ kind = "rune", name = name, ref = name, group = tostring(mod.type or "Rune") .. ": " .. slot,
+						level = mod.levelReq }, lines)
+				end
+			end
+		end
+	end
+
+	local f = assert(io.open(args.path, "wb"))
+	f:write(json.encode(entities))
+	f:close()
+	return { path = args.path, entities = #entities }
 end
 
 -- Escape hatch: run arbitrary Lua inside PoB (globals: build, data, main, launch).

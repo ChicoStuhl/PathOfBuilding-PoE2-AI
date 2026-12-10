@@ -75,6 +75,11 @@ function AILiveSync:OnFrame(main)
 	if isCurrent then
 		self.restoreViewMode = build.viewMode
 	end
+	if build and main.mode == "BUILD" then
+		-- Dev mode autosaves the open build on Shutdown; that would overwrite the file the AI just wrote
+		-- (or, when switching builds, save an unchanged build for nothing).
+		build.abortSave = true
+	end
 	main:SetMode("BUILD", buildPath, buildName)
 end
 

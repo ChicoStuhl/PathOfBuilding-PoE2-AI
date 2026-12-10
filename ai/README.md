@@ -24,3 +24,15 @@ Set `POB_BUILDS_DIR` to override where builds are saved.
 2. Ask Claude to call `pob_live_start("<name>")`. Every change is saved and the window reloads it
    (`src/Modules/AILiveSync.lua` polls `<builds>/ai_live_request.txt` every 0.5 s).
 3. If you have unsaved edits in the window, the reload is skipped and a toast is shown.
+
+## Mechanics interaction graph
+
+`mechanics/` builds `cache/mechanics.db` (SQLite) from PoB's own data: every passive (incl. all
+ascendancies and keystones), unique and gem, each text line, and (mechanic, role) edges such as
+`Power Charge:generate`, `Corpse:sustain`, `Combo:payoff`. Roles come from PoB's mod parser when it
+understands a line and from `mechanics/taxonomy.py` (verb-nearest-to-mention rules) otherwise.
+
+- Rebuilt automatically when `src/Data` changes, or with the `mech_rebuild` tool /
+  `ai\.venv\Scripts\python ai\mechanics\build_graph.py` (needs `cache/entities.json` from the bridge).
+- MCP tools: `mech_loops`, `mech_who`, `mech_entity`, `mech_search`, `mech_list`, `mech_rebuild`.
+- To teach it a new mechanic, add it to `MECHANICS` in `taxonomy.py` and rebuild.
