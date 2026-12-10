@@ -50,3 +50,9 @@ runtime/SimpleGraphic/Screenshots
 
 .emmyrc.json
 .luarc.json
+
+# AI bridge (local build outputs)
+ai/.venv/
+ai/bin/
+ai/cache/
+__pycache__/

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pob": {
+      "command": "D:/POEIA/ai/.venv/Scripts/python.exe",
+      "args": ["D:/POEIA/ai/mcp/pob_mcp.py"]
+    }
+  }
+}
