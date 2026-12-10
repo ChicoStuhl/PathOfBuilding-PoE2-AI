@@ -24,6 +24,7 @@ local function readRequest(path)
 	local text = file:read("*a")
 	file:close()
 	os.remove(path)
+	text = text:gsub("^\239\187\191", "") -- tolerate a UTF-8 BOM (PowerShell's Set-Content adds one)
 	local buildPath = text:match("^([^\t\r\n]+)")
 	return buildPath
 end

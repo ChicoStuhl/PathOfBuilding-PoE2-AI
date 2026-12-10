@@ -4205,6 +4205,28 @@ function calcs.offence(env, actor, activeSkill)
 		output.ScaledDamageEffect = output.ScaledDamageEffect * (1 + output.DoubleDamageEffect + output.TripleDamageEffect)
 
 		output.DpsMultiplier = ( skillData.dpsMultiplier or 1 ) * calcLib.mod(skillModList, skillCfg, "DPS")
+		-- Skills that turn each consumed corpse into a separate damaging instance (e.g. Bitter Dead cores)
+		if skillData.corpsesPerUseFromFirstSet then
+			local grantedEffect = activeSkill.activeEffect.grantedEffect
+			local firstSetStats = calcLib.buildSkillInstanceStats(activeSkill.activeEffect, grantedEffect, grantedEffect.statSets[1], env.useAltGemQualityStats)
+			local maxCorpses = m_max(firstSetStats[skillData.corpsesPerUseFromFirstSet] or 0, 1)
+			local available = skillModList:GetMultiplier("CorpsesAvailablePerUse", skillCfg)
+			local corpses = available > 0 and m_min(available, maxCorpses) or maxCorpses
+			globalOutput.CorpsesConsumedPerUse = corpses
+			globalOutput.MaxCorpsesConsumedPerUse = maxCorpses
+			local notDestroyed = m_min(skillModList:Sum("BASE", skillCfg, "CorpseNotDestroyedChance"), 100)
+			globalOutput.CorpseNotDestroyedChance = notDestroyed
+			globalOutput.CorpsesDestroyedPerUse = corpses * (1 - notDestroyed / 100)
+			output.DpsMultiplier = output.DpsMultiplier * corpses
+			if globalBreakdown then
+				local lines = { s_format("%d ^8(corpses the skill can transform per use)", maxCorpses) }
+				if available > 0 then
+					t_insert(lines, s_format("%d ^8(corpses available per use, from Configuration)", available))
+				end
+				t_insert(lines, s_format("= %d ^8(damage per second is multiplied by this)", corpses))
+				globalBreakdown.CorpsesConsumedPerUse = lines
+			end
+		end
 		-- Triggered skills that keep hitting for their duration overlap instead of replacing each other
 		if skillData.triggerOverlapsDuration and skillData.triggerRate and globalOutput.Duration then
 			globalOutput.TriggerOverlaps = skillData.triggerRate * globalOutput.Duration

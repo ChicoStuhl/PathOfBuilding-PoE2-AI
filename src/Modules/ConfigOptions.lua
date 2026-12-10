@@ -267,6 +267,10 @@ local configSettings = {
 	{ var = "Unbound", type = "check", label = "Are you Unbound?", ifSkill = "Unbound Avatar", apply = function(val, modList, enemyModList)
 		modList:NewMod("Condition:Unbound", "FLAG", true, "Config")
 	end },
+	{ label = "Bitter Dead:", ifSkill = "Bitter Dead" },
+	{ var = "bitterDeadCorpsesAvailable", type = "count", label = "Corpses available per cast (if not max):", ifSkill = "Bitter Dead", tooltip = "Bitter Dead transforms up to its corpse limit into cores per cast; each core hits and explodes.\nDamage per second is multiplied by the number of corpses transformed.\nUse this to model fights with fewer corpses (e.g. bosses).", apply = function(val, modList, enemyModList)
+		modList:NewMod("Multiplier:CorpsesAvailablePerUse", "BASE", val, "Config")
+	end },
 	{ label = "Bladestorm:", ifSkill = "Bladestorm", includeTransfigured = true },
 	{ var = "bladestormInBloodstorm", type = "check", label = "Are you in a Bloodstorm?", ifSkill = "Bladestorm", includeTransfigured = true, apply = function(val, modList, enemyModList)
 		modList:NewMod("Condition:BladestormInBloodstorm", "FLAG", true, "Config", { type = "SkillName", skillName = "Bladestorm", includeTransfigured = true })

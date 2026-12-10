@@ -750,6 +750,49 @@ function commands.get_unique(args)
 	return { name = item.name, raw = item.raw }
 end
 
+-- Everything that can vary on a unique: base variants, variants, ranged lines, and the value range
+-- reachable by corruption (each line x0.78-1.22), so the AI can evaluate every scenario.
+function commands.unique_scenarios(args)
+	local item = main.uniqueDB.list[args.name]
+	if not item then
+		local q = lower(args.name)
+		for name, it in pairs(main.uniqueDB.list) do
+			if lower(name) == q or lower(it.title or name:match("^(.-),") or "") == q then
+				item = it
+				break
+			end
+		end
+	end
+	if not item then
+		error("unique not found: " .. tostring(args.name))
+	end
+	local raw = item.raw or ""
+	local out = { name = item.name, baseVariants = { }, variants = { }, lines = { } }
+	for v in raw:gmatch("Base Variant: ([^\n]+)") do
+		table.insert(out.baseVariants, v)
+	end
+	for v in raw:gmatch("\nVariant: ([^\n]+)") do
+		table.insert(out.variants, v)
+	end
+	for line in raw:gmatch("[^\n]+") do
+		local text = line:gsub("{[^}]*}", "")
+		local lo, hi = text:match("%((%-?[%d%.]+)%-(%-?[%d%.]+)%)")
+		local single = text:match("^[%+]?(%-?[%d%.]+)%%?") or text:match("(%d+)%%")
+		if (lo or single) and not line:match("^%a[%a ]+: ") then
+			local base = tonumber(hi or single)
+			table.insert(out.lines, {
+				line = text,
+				tags = line:match("^({[^}]*})") ,
+				maxRoll = base,
+				corruptedMin = base and math.floor(base * 0.78 * 100 + 0.5) / 100,
+				corruptedMax = base and math.floor(base * 1.22 * 100 + 0.5) / 100,
+			})
+		end
+	end
+	out.howTo = "Best roll: {range:1}. Corrupt: add a 'Corrupted' line and prefix a line with {corruptedRange:1.22} (0.78-1.22)."
+	return out
+end
+
 function commands.search_bases(args)
 	local q = lower(args.query)
 	local results = { }
@@ -1025,7 +1068,10 @@ function commands.unsupported_mods()
 		if item and slot:IsShown() then
 			for _, listName in ipairs({ "enchantModLines", "runeModLines", "implicitModLines", "explicitModLines", "crucibleModLines" }) do
 				for _, modLine in ipairs(item[listName] or { }) do
-					if modLine.extra or (modLine.modList and #modLine.modList == 0) then
+					local vl = modLine.variantList
+					local active = not vl or vl[item.variant] or vl[item.variantAlt] or vl[item.variantAlt2]
+						or vl[item.variantAlt3] or vl[item.variantAlt4] or vl[item.variantAlt5]
+					if active and (modLine.extra or (modLine.modList and #modLine.modList == 0)) then
 						table.insert(result.items, { slot = slot.slotName, item = item.name, line = modLine.line, partial = modLine.extra ~= nil and modLine.modList and #modLine.modList > 0 or false })
 					end
 				end

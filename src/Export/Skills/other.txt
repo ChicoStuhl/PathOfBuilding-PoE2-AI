@@ -154,15 +154,37 @@ statMap = {
 #skill BitterDeadPlayer
 #set BitterDeadPlayer
 #flags
+statMap = {
+	["base_chance_to_not_consume_corpse_%"] = {
+		mod("CorpseNotDestroyedChance", "BASE", nil),
+	},
+},
 #mods
 #set BitterDeadExplosionPlayer
 #flags spell area
+#baseMod skill("corpsesPerUseFromFirstSet", "volatile_dead_base_number_of_corpses_to_consume")
+statMap = {
+	["base_chance_to_not_consume_corpse_%"] = {
+		mod("CorpseNotDestroyedChance", "BASE", nil),
+	},
+},
 #mods
 #set BitterDeadChillAuraPlayer
 #flags spell area
+#baseMod skill("corpsesPerUseFromFirstSet", "volatile_dead_base_number_of_corpses_to_consume")
+statMap = {
+	["base_chance_to_not_consume_corpse_%"] = {
+		mod("CorpseNotDestroyedChance", "BASE", nil),
+	},
+},
 #mods
 #set BitterDeadRuneAuraPlayer
 #flags spell area
+statMap = {
+	["base_chance_to_not_consume_corpse_%"] = {
+		mod("CorpseNotDestroyedChance", "BASE", nil),
+	},
+},
 #mods
 #skillEnd
 

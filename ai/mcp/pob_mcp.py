@@ -529,6 +529,14 @@ def pob_get_unique(name: str) -> Any:
 
 
 @server.tool()
+def pob_unique_scenarios(name: str) -> Any:
+    """Everything that can vary on a unique: base variants (Runemastered/Runeforged), variants, ranged lines
+    with their max roll, and the value range reachable by corruption (each line x0.78-1.22). Use it to
+    evaluate best-roll and corrupted scenarios (e.g. Enezun's Charge 25% -> 30% corrupted)."""
+    return _call("unique_scenarios", name=name)
+
+
+@server.tool()
 def pob_search_bases(query: str = "", type: str | None = None, limit: int = 40) -> Any:
     """Search item base types (for crafting rares)."""
     return _call("search_bases", query=query, type=type, limit=limit)

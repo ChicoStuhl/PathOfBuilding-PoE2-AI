@@ -2222,6 +2222,11 @@ skills["BitterDeadPlayer"] = {
 			label = "Bitter Dead",
 			incrementalEffectiveness = 0.054999999701977,
 			statDescriptionScope = "bitter_dead_statset_0",
+			statMap = {
+				["base_chance_to_not_consume_corpse_%"] = {
+					mod("CorpseNotDestroyedChance", "BASE", nil),
+				},
+			},
 			baseFlags = {
 			},
 			constantStats = {
@@ -2286,6 +2291,14 @@ skills["BitterDeadPlayer"] = {
 			incrementalEffectiveness = 0.12999999523163,
 			damageIncrementalEffectiveness = 0.0096000004559755,
 			statDescriptionScope = "bitter_dead_statset_1",
+			baseMods = {
+				skill("corpsesPerUseFromFirstSet", "volatile_dead_base_number_of_corpses_to_consume"),
+			},
+			statMap = {
+				["base_chance_to_not_consume_corpse_%"] = {
+					mod("CorpseNotDestroyedChance", "BASE", nil),
+				},
+			},
 			baseFlags = {
 				spell = true,
 				area = true,
@@ -2358,6 +2371,14 @@ skills["BitterDeadPlayer"] = {
 			incrementalEffectiveness = 0.12999999523163,
 			damageIncrementalEffectiveness = 0.0096000004559755,
 			statDescriptionScope = "bitter_dead_statset_2",
+			baseMods = {
+				skill("corpsesPerUseFromFirstSet", "volatile_dead_base_number_of_corpses_to_consume"),
+			},
+			statMap = {
+				["base_chance_to_not_consume_corpse_%"] = {
+					mod("CorpseNotDestroyedChance", "BASE", nil),
+				},
+			},
 			baseFlags = {
 				spell = true,
 				area = true,
@@ -2430,6 +2451,11 @@ skills["BitterDeadPlayer"] = {
 			incrementalEffectiveness = 0.12999999523163,
 			damageIncrementalEffectiveness = 0.0096000004559755,
 			statDescriptionScope = "bitter_dead_statset_3",
+			statMap = {
+				["base_chance_to_not_consume_corpse_%"] = {
+					mod("CorpseNotDestroyedChance", "BASE", nil),
+				},
+			},
 			baseFlags = {
 				spell = true,
 				area = true,

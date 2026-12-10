@@ -5,6 +5,44 @@ conditions set in the Configuration tab. Many strong mechanics are conditional, 
 or not modelled at all. Design the build around mechanics and interactions first, then use PoB to
 measure and tune.
 
+## 0. Decide the build's priority first
+
+Every build has one priority mechanic that everything else serves (e.g. "keep corpses alive" for a corpse
+consumer, "never run out of Power Charges" for Flicker Strike, "Ward never runs dry" for a Ward spender).
+Ask the user if it is not obvious, and write it down. Then:
+- pick items, ascendancy, supports and passives that secure the priority **first**, even if a DPS-only
+  comparison prefers something else;
+- optimise damage and defence only inside that constraint (never trade the priority away for DPS);
+- report how well the priority is met (e.g. "61% chance to not destroy corpses: each corpse lasts ~2.6
+  uses") and what is still missing.
+
+### Scenario coverage checklist (do not skip a dimension)
+
+You cannot brute-force every combination, but you must not miss a *kind* of option. For the priority
+mechanic and for every key piece, go through each dimension and record what you checked:
+
+1. **All sources of the mechanic** - `mech_loops` / `mech_who` over every kind: passives, keystones, *all*
+   ascendancies, uniques, craftable affixes, runes/soul cores/idols, skill and support gems
+   (including quality and alternative quality lines), jewels and tree-pathing jewels.
+2. **Roll values** - uniques and affixes have ranges; use the best roll when the budget is unlimited
+   (`{range:1}` in item text), the budget-appropriate roll otherwise.
+3. **Corruption** - a corrupted unique scales each line by 0.78-1.22 (write `{corruptedRange:1.22}` before
+   the line plus a `Corrupted` line; e.g. Enezun's Charge 25% -> 30%). Also check corruption implicits
+   (`mech_who(..., kinds=["affix"])` with group "Corruption") and corrupted gems (+1 level, 23% quality).
+4. **Item variants** - Runemastered / Runeforged base variants and unique variants (`Selected Base Variant`,
+   `Selected Variant`) can add Ward, quality or completely different lines.
+5. **Gem quality** - normal and alternative quality (Advanced Thaumaturgy), and every quality source
+   ("+% to Quality of all Skills", Dialla's Desire...).
+6. **Interactions with other skills** - generators/feeders, triggers, minions used as resources.
+7. **Ascendancy alternatives** - compare every ascendancy that has a source for the priority, not only the
+   one with the highest DPS.
+8. **Tree pathing** - alternate starts, connect-then-refund, prune.
+9. **Configuration assumptions** - `pob_config_impact`; set realistic values for the scenario
+   (mapping vs. boss, number of corpses/minions available...).
+
+Measure each candidate with `pob_try_changes` (or snapshot/restore) against the priority first and the
+secondary score second, and report the alternatives you rejected and why.
+
 ## 1. Understand the core skill (`pob_gem_info`)
 
 Read the gem's full text, not just its tags:
