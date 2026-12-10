@@ -129,6 +129,7 @@ function main:Init()
 		for k, v in pairs(LoadModule("Data/ModCache")) do
 			modLib.parseModCache[k] = v
 		end
+		LoadModule("Modules/AIPatches").patchModCache(modLib.parseModCache)
 	end
 
 	--[[ this does not work properly anymore see PR #7675

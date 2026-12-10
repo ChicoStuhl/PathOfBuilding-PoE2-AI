@@ -22,7 +22,12 @@ print = function(...)
 	io.stderr:write(table.concat(parts, "\t"), "\n")
 end
 
+-- HeadlessWrapper waits for a key press (io.read) if PoB fails to start; never block on our protocol pipe.
+local realRead = io.read
+io.read = function() return nil end
 dofile("HeadlessWrapper.lua")
+io.read = realRead
+local startupError = __mainObject__ and __mainObject__.promptMsg
 -- HeadlessWrapper's ConPrintf uses print, which now goes to stderr.
 
 local json = require("dkjson")
@@ -1370,8 +1375,12 @@ local function respond(obj)
 	protocolOut:flush()
 end
 
+if startupError then
+	respond({ id = 0, ok = false, error = "PoB failed to start: " .. tostring(startupError):gsub("%^x%x%x%x%x%x%x", ""):gsub("%^%d", "") })
+	return
+end
 takePrompt()
-respond({ id = 0, ok = true, result = { ready = true } })
+respond({ id = 0, ok = true, result = { ready = true, patchWarnings = AI_PATCH_WARNINGS or { } } })
 
 for line in io.stdin:lines() do
 	if line:match("%S") then

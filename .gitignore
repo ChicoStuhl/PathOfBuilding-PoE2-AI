@@ -56,3 +56,4 @@ ai/.venv/
 ai/bin/
 ai/cache/
 __pycache__/
+exports/

@@ -967,6 +967,8 @@ data.skillStatMapMeta = {
 for _, type in pairs(skillTypes) do
 	LoadModule("Data/Skills/" .. type)(data.skills, makeSkillMod, makeFlagMod, makeSkillDataMod)
 end
+-- Fork-specific skill fixes (see Modules/AIPatches.lua)
+LoadModule("Modules/AIPatches").patchSkills(data.skills, makeSkillMod, makeFlagMod, makeSkillDataMod)
 for skillId, grantedEffect in pairs(data.skills) do
 	grantedEffect.name = sanitiseText(grantedEffect.name)
 	grantedEffect.id = skillId
