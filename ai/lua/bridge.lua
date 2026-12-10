@@ -9,6 +9,8 @@ local runtime = POBHOST_RUNTIME or "../runtime"
 package.path = "../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path
 package.cpath = runtime .. "/?.dll;" .. package.cpath
 
+AI_BRIDGE_HEADLESS = true
+
 -- Keep the real stdout for the protocol; everything PoB prints goes to stderr.
 local protocolOut = io.stdout
 io.output(io.stderr)

@@ -30,19 +30,21 @@ LOG_FILE = REPO / "ai" / "bin" / "bridge.log"
 CACHE_DIR = REPO / "ai" / "cache"
 
 
-def _default_builds_dir() -> Path:
+def builds_dir() -> Path:
+    """Folder the PoB window uses for builds. The fork's GUI announces it in ai/cache/gui_buildpath.txt."""
     if os.environ.get("POB_BUILDS_DIR"):
         return Path(os.environ["POB_BUILDS_DIR"])
-    user_dir = Path.home() / "Documents" / "Path of Building (PoE2)"
-    settings = user_dir / "Settings.xml"
-    if settings.exists():
-        m = re.search(r'buildPath="([^"]+)"', settings.read_text(encoding="utf-8", errors="ignore"))
-        if m:
-            return Path(m.group(1))
-    return user_dir / "Builds"
-
-
-BUILDS_DIR = _default_builds_dir()
+    announced = CACHE_DIR / "gui_buildpath.txt"
+    if announced.exists():
+        text = announced.read_text(encoding="utf-8", errors="ignore").strip()
+        if text:
+            return Path(text)
+    for user_dir in (SRC_DIR, Path.home() / "Documents" / "Path of Building (PoE2)"):
+        settings = user_dir / "Settings.xml"
+        if settings.exists():
+            m = re.search(r'buildPath="([^"]+)"', settings.read_text(encoding="utf-8", errors="ignore"))
+            return Path(m.group(1)) if m else user_dir / "Builds"
+    return SRC_DIR / "Builds"
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +245,30 @@ server = MCPServer(
 )
 
 
+MUTATING = {
+    "new_build", "set_class", "set_level", "load_xml", "load_file", "alloc_nodes", "dealloc_nodes",
+    "reset_tree", "add_skill_group", "remove_skill_group", "set_main_skill", "add_item", "remove_item",
+    "set_config", "run_lua",
+}
+LIVE_REQUEST_FILE = "ai_live_request.txt"
+live: dict[str, Any] = {"path": None, "seq": 0, "paused": 0}
+
+
+def _live_push() -> None:
+    """Save the build to the live file and ask the running PoB GUI to (re)load it."""
+    path = live["path"]
+    if not path:
+        return
+    bridge.call("save_file", {"path": str(path)})
+    live["seq"] += 1
+    (builds_dir() / LIVE_REQUEST_FILE).write_text(f"{path}\t{live['seq']}\n", encoding="utf-8")
+
+
 def _call(cmd: str, **args: Any) -> Any:
-    return bridge.call(cmd, {k: v for k, v in args.items() if v is not None})
+    result = bridge.call(cmd, {k: v for k, v in args.items() if v is not None})
+    if cmd in MUTATING and live["path"] and not live["paused"]:
+        _live_push()
+    return result
 
 
 # Build lifecycle ---------------------------------------------------------------
@@ -289,15 +313,15 @@ def pob_export_code() -> str:
 @server.tool()
 def pob_list_saved_builds() -> list[str]:
     """List build files in the user's Path of Building (PoE2) Builds folder."""
-    if not BUILDS_DIR.exists():
+    if not builds_dir().exists():
         return []
-    return sorted(str(p.relative_to(BUILDS_DIR)) for p in BUILDS_DIR.rglob("*.xml"))
+    return sorted(str(p.relative_to(builds_dir())) for p in builds_dir().rglob("*.xml"))
 
 
 @server.tool()
 def pob_load_build(name: str) -> Any:
     """Load a build from the user's PoB Builds folder (name relative to it, with or without .xml)."""
-    path = BUILDS_DIR / (name if name.endswith(".xml") else f"{name}.xml")
+    path = builds_dir() / (name if name.endswith(".xml") else f"{name}.xml")
     if not path.exists():
         raise BridgeError(f"{path} not found")
     return _call("load_file", path=str(path))
@@ -307,10 +331,10 @@ def pob_load_build(name: str) -> Any:
 def pob_save_to_builds(name: str, overwrite: bool = False) -> Any:
     """Save the current build into the user's PoB Builds folder so it shows up in Path of Building."""
     safe = re.sub(r'[<>:"/\\|?*]', "_", name).strip()
-    path = BUILDS_DIR / f"{safe}.xml"
+    path = builds_dir() / f"{safe}.xml"
     if path.exists() and not overwrite:
         raise BridgeError(f"{path} already exists; pass overwrite=true to replace it")
-    BUILDS_DIR.mkdir(parents=True, exist_ok=True)
+    builds_dir().mkdir(parents=True, exist_ok=True)
     return _call("save_file", path=str(path))
 
 
@@ -496,6 +520,37 @@ def pob_set_config(values: dict[str, Any]) -> Any:
     return _call("set_config", values=values)
 
 
+# Live sync with the PoB GUI -------------------------------------------------------
+
+
+@server.tool()
+def pob_live_start(name: str) -> Any:
+    """Start live mode: the current build is saved as <name>.xml in the PoB Builds folder and the running
+    Path of Building window opens it. After that every change is saved and the window reloads automatically.
+    Requires the user's PoB to be this fork (it polls the Builds folder for ai_live_request.txt)."""
+    safe = re.sub(r'[<>:"/\\|?*]', "_", name).strip()
+    builds_dir().mkdir(parents=True, exist_ok=True)
+    live["path"] = builds_dir() / f"{safe}.xml"
+    _live_push()
+    return {"live": True, "path": str(live["path"])}
+
+
+@server.tool()
+def pob_live_stop() -> Any:
+    """Stop live mode (the build file stays where it is)."""
+    path, live["path"] = live["path"], None
+    return {"live": False, "lastPath": str(path) if path else None}
+
+
+@server.tool()
+def pob_live_push() -> Any:
+    """Force a save + reload in the PoB window (live mode must be on)."""
+    if not live["path"]:
+        raise BridgeError("live mode is off; call pob_live_start first")
+    _live_push()
+    return {"pushed": str(live["path"]), "seq": live["seq"]}
+
+
 # Advanced ----------------------------------------------------------------------
 
 
@@ -506,11 +561,13 @@ def pob_try_changes(lua: str, stats: list[str] | None = None) -> Any:
     keys = stats or ["CombinedDPS", "Life", "EnergyShield", "TotalEHP"]
     snapshot = _call("save_xml")["xml"]
     before = _call("get_stats", keys=keys)
+    live["paused"] += 1
     try:
         _call("run_lua", code=lua)
         after = _call("get_stats", keys=keys)
     finally:
         _call("load_xml", xml=snapshot)
+        live["paused"] -= 1
     return {k: {"before": before.get(k), "after": after.get(k)} for k in keys}
 
 

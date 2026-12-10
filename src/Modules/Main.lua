@@ -403,6 +403,10 @@ function main:OnFrame()
 	end
 
 	self:CallMode("OnFrame", self.inputEvents, self.viewPort)
+	if not self.aiLiveSync then
+		self.aiLiveSync = LoadModule("Modules/AILiveSync")
+	end
+	self.aiLiveSync:OnFrame(self)
 
 	if launch.updateErrMsg then
 		t_insert(self.toastMessages, string.format("Update check failed!\n%s", launch.updateErrMsg))

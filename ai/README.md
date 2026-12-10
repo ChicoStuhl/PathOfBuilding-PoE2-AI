@@ -16,3 +16,11 @@ Setup:
 
 The server is registered in `.mcp.json` at the repo root. Bridge stderr is logged to `ai/bin/bridge.log`.
 Set `POB_BUILDS_DIR` to override where builds are saved.
+
+## Live mode (watch the AI edit in the PoB window)
+
+1. Run this fork's GUI: `runtime\Path{space}of{space}Building-PoE2.exe` (dev mode, builds live in `src/Builds`).
+   On start it writes its builds folder to `ai/cache/gui_buildpath.txt` so the MCP server saves to the same place.
+2. Ask Claude to call `pob_live_start("<name>")`. Every change is saved and the window reloads it
+   (`src/Modules/AILiveSync.lua` polls `<builds>/ai_live_request.txt` every 0.5 s).
+3. If you have unsaved edits in the window, the reload is skipped and a toast is shown.
