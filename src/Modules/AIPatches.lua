@@ -69,24 +69,27 @@ function AIPatches.patchSkills(skills, mod, flag, skill)
 			warn("Bitter Dead: no damaging stat set found for the corpse count patch")
 		end
 	end
-	if bd and bd.statSets then
-		if hasStat(bd.altQualityStats, altStat) then
-			for _, statSet in ipairs(bd.statSets) do
+	-- Any skill whose quality or alternative quality grants a chance to not destroy consumed corpses
+	-- (1.0: Profane Ritual, Volatile Dead, Corpse Conservation...; Bitter Dead before 1.0).
+	local mapped = 0
+	for _, grantedEffect in pairs(skills) do
+		if hasStat(grantedEffect.qualityStats, altStat) or hasStat(grantedEffect.altQualityStats, altStat) then
+			for _, statSet in ipairs(grantedEffect.statSets or { }) do
 				statSet.statMap = statSet.statMap or { }
 				if not statSet.statMap[altStat] then
 					statSet.statMap[altStat] = { mod("CorpseNotDestroyedChance", "BASE", nil) }
 				end
 			end
-		else
-			warn("Bitter Dead alternative quality no longer grants %s; patch skipped", altStat)
+			mapped = mapped + 1
 		end
 	end
+	AIPatches.corpseQualitySkills = mapped
 end
 
 -- Lines this fork parses (see ModParser specialModList) that the shipped Data/ModCache.lua may hold
 -- as unparsed; dropping those cache entries makes the parser handle them.
 local reparsePatterns = {
-	"chance to not destroy corpses when consuming corpses",
+	"chance to not destroy corpses when consuming",
 }
 
 -- Called by Modules/Main.lua after loading Data/ModCache.lua.
