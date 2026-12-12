@@ -1028,6 +1028,9 @@ function calcs.offence(env, actor, activeSkill)
 	if skillModList:Flag(nil, "CompanionDamageAppliesToPlayer") then
 		-- Companion Damage conversion from Inspiring Ally
 		local tempCfg = copyTable(skillCfg, true)
+		-- The shallow copy shares skillTypes with the skill itself; give the temporary cfg its own table,
+		-- otherwise the skill stays tagged as CreatesCompanion for every later pass that reuses it
+		tempCfg.skillTypes = copyTable(skillCfg.skillTypes, true)
 		tempCfg.skillTypes[SkillType.CreatesCompanion] = true -- Add companion skill tag to cfg so it doesn't fail
 		for _, value in ipairs(skillModList:Tabulate("LIST", tempCfg, "MinionModifier")) do
 			local mod = value.value and value.value.mod
@@ -1756,7 +1759,8 @@ function calcs.offence(env, actor, activeSkill)
 	end
 	if skillModList:Flag(skillCfg, "RevivingMinion") then
 		local MinionRevivalSpeedMod = calcLib.mod(skillModList, skillCfg, "MinionRevivalSpeed")
-		local baseMinionRevivalTime = skillModList:Override(skillCfg, "BaseReviveTime") or data.misc.MinionRevivalTimeBase
+		local baseMinionRevivalTime = skillModList:Override(skillCfg, "BaseReviveTime") or (activeSkill.skillTypes[SkillType.CreatesCompanion] and data.misc.CompanionRevivalTimeBase or data.misc.MinionRevivalTimeBase)
+
 		output.MinionRevivalSpeed = baseMinionRevivalTime * (1 / MinionRevivalSpeedMod)
 		if breakdown then
 			breakdown.MinionRevivalSpeed = {
@@ -1802,6 +1806,7 @@ function calcs.offence(env, actor, activeSkill)
 	end
 	if activeSkill.skillTypes[SkillType.GeneratesRemnants] then
 		local remnantEffectMod = calcLib.mod(skillModList, skillCfg, "RemnantEffect")
+		output.RemnantsAffectAllies = skillModList:Flag(skillCfg, "RemnantsAffectAllies") or nil
 		output.RemnantEffectMod = remnantEffectMod
 		if breakdown then
 			breakdown.RemnantEffectMod = breakdown.mod(skillModList, skillCfg, "RemnantEffect")
@@ -1829,15 +1834,18 @@ function calcs.offence(env, actor, activeSkill)
 			end
 		end
 		local baseChaosGainPerFlame = skillModList:Sum("BASE", skillCfg, "BreachFlameChaosGain")
-		local doubled = modDB:Flag(nil, "BreachFlameEffectDoubled") and 2 or 1
 		if baseChaosGainPerFlame > 0 then
-			output.ChaosGainPerFlame = m_floor(baseChaosGainPerFlame * remnantEffectMod * doubled)
+			local chaosGain, flameMultiplier = calcs.purpleFlameChaosGainPerFlame(skillModList, skillCfg, baseChaosGainPerFlame, remnantEffectMod, output.RemnantsAffectAllies)
+			output.ChaosGainPerFlame = chaosGain
 			if breakdown then
 				breakdown.ChaosGainPerFlame = {
 					s_format("%d%% ^8(base chaos gain per flame)", baseChaosGainPerFlame),
 					s_format("x %.2f ^8(remnant effect modifier)", remnantEffectMod),
-					s_format("= %d%% ^8(damage gained as chaos per flame)", output.ChaosGainPerFlame),
 				}
+				if flameMultiplier == 2 then
+					t_insert(breakdown.ChaosGainPerFlame, "x 2 ^8(doubled effect of Flames of Chayula on you)")
+				end
+				t_insert(breakdown.ChaosGainPerFlame, s_format("= %d%% ^8(damage gained as chaos per flame)", chaosGain))
 			end
 		end
 		local baseLifeLeech = skillModList:Sum("BASE", skillCfg, "BreachFlameLifeLeech")
@@ -2566,6 +2574,7 @@ function calcs.offence(env, actor, activeSkill)
 	end
 
 	-- Cache global damage disabling flags
+	local canDealDamageOverTime = not skillModList:Flag(skillCfg, "DealNoDamageOverTime")
 	local canDeal = { }
 	for _, damageType in ipairs(dmgTypeList) do
 		canDeal[damageType] = not skillModList:Flag(skillCfg, "DealNo"..damageType, "DealNoDamage")
@@ -4052,11 +4061,15 @@ function calcs.offence(env, actor, activeSkill)
 					local critChance = output.CritChance / 100
 					local nonCritChance = 1 - critChance
 
-					local critBonusMultiplier =
-						1 * critChance + 								  -- 100% crit damage, crit% of the time
-						0.7 * nonCritChance * critChance +				  -- 70% if we roll non-crit then a crit
-						0.4 * m_pow(nonCritChance, 2) * critChance + -- 40% if we roll two non-crit then a crit
-						0.1 * m_pow(nonCritChance, 3) * critChance   -- 10% if we roll three non-crits then a crit
+					-- Each re-roll stacks the less Critical Damage Bonus additively, until no bonus is left
+					local critBonusMultiplier = 0
+					for rerolls = 0, 99 do
+						local bonus = 1 + data.inevitableCritDamageBonusPerReroll / 100 * rerolls
+						if bonus <= 0 then
+							break
+						end
+						critBonusMultiplier = critBonusMultiplier + bonus * m_pow(nonCritChance, rerolls) * critChance
+					end
 					if skillModList:Flag(cfg, "BifurcateCrit") then
 						-- The terminating stage can crit twice, so scale its one-or-more-crit bonus
 						-- by the expected number of crits on that stage.
@@ -4460,8 +4473,11 @@ function calcs.offence(env, actor, activeSkill)
 						if damageType == "Physical" then
 							local enemyArmourMin = 0
 							if modDB:GetCondition("CanArmourBreakBelowZero", cfg, nil) then -- check for possibility to break Armour below zero
-								enemyArmourMin = -enemyDB:Sum("BASE", { source = "Config"}, "Armour") or 0 -- adjust minimum armour value
-								enemyDB:ReplaceMod("Armour", "OVERRIDE", -enemyDB:Sum("BASE", { source = "Config" }, "Armour"), "ArmourBreak", { type = "Condition", var = "ArmourBrokenBelowZeroMax" }, { type = "GlobalEffect", effectType= "Debuff", effectName = "ArmourBreak" }) -- if Config is set to Max, add mod with max value (use replace to avoid doubling)
+								enemyArmourMin = -enemyDB:Sum("BASE", { source = "Config" }, "Armour")
+								-- Keep the temporary override on this evaluation's enemy DB.
+								if enemyDB:GetCondition("ArmourBrokenBelowZeroMax") and not enemyDB:Override(nil, "Armour") then
+									enemyDB:NewMod("Armour", "OVERRIDE", enemyArmourMin, "ArmourBreak", { type = "Condition", var = "ArmourBrokenBelowZeroMax" }, { type = "GlobalEffect", effectType= "Debuff", effectName = "ArmourBreak" })
+								end
 							end
 							local enemyArmour = enemyDB:Override(nil, "Armour") or m_max(calcLib.val(enemyDB, "Armour"), enemyArmourMin)
 							local chanceIgnoreEnemyArmour = m_min(skillModList:Sum("BASE", cfg, "ChanceToIgnoreEnemyArmour") / 100, 1)
@@ -5551,7 +5567,7 @@ function calcs.offence(env, actor, activeSkill)
 		---@param defaultDamageTypes table
 		local function calcDamagingAilmentOutputs(ailment, ailmentDamageType, defaultDamageTypes)
 
-			if not canDeal[ailmentDamageType] then
+			if not canDealDamageOverTime or not canDeal[ailmentDamageType] then
 				return
 			end
 
@@ -6332,7 +6348,7 @@ function calcs.offence(env, actor, activeSkill)
 		combineStat("ImpaleModifier", "CHANCE", "ImpaleChance")
 	end
 
-	if skillData.decay and canDeal.Chaos then
+	if canDealDamageOverTime and skillData.decay and canDeal.Chaos then
 		-- Calculate DPS for Decay effect
 		skillFlags.decay = true
 		activeSkill.decayCfg = {
@@ -6378,7 +6394,7 @@ function calcs.offence(env, actor, activeSkill)
 	end
 
 	local baseDropsBurningGround = modDB:Sum("BASE", nil, "DropsBurningGround")
-	if baseDropsBurningGround > 0 then
+	if canDealDamageOverTime and baseDropsBurningGround > 0 then
 		if canDeal.Fire then
 			local dotCfg = {
 				flags = bor(ModFlag.Dot),
@@ -6440,7 +6456,9 @@ function calcs.offence(env, actor, activeSkill)
 	activeSkill.dotCfg = dotCfg
 	output.TotalDotInstance = 0
 
-	runSkillFunc("preDotFunc")
+	if canDealDamageOverTime then
+		runSkillFunc("preDotFunc")
+	end
 
 	---Section Handles Generic Damage over time [DOT]
 	for _, damageType in ipairs(dmgTypeList) do
@@ -6453,7 +6471,7 @@ function calcs.offence(env, actor, activeSkill)
 		else
 			baseVal = 0
 		end
-		if baseVal > 0 or (output[damageType.."Dot"] or 0) > 0 then
+		if canDealDamageOverTime and (baseVal > 0 or (output[damageType.."Dot"] or 0) > 0) then
 			skillFlags.dot = true
 			local effMult = 1
 			--Section handles Enemy Damage Taken based on Configs
